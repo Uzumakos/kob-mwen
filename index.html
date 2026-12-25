@@ -166,6 +166,7 @@ section[hidden]{display:none}
 @keyframes drift2{from{transform:translate(0,0)}to{transform:translate(-18px,-12px)}}
 @keyframes dlgIn{from{opacity:0;transform:translateY(24px) scale(.96)}to{opacity:1;transform:none}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+button:disabled{opacity:.45;cursor:not-allowed}
 </style>
 </head>
 <body>
@@ -260,12 +261,12 @@ section[hidden]{display:none}
       <form id="sheetForm" style="padding:0">
         <label>Apps Script web app address<input id="sUrl" type="url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off"></label>
         <label>Access token from the Sheet<input id="sTok" type="password" autocomplete="off"></label>
-        <div class="acts"><button class="ghost" type="button" id="sOff">Use this phone only</button><button class="primary" type="submit">Connect</button></div>
-        <div class="status" id="sStat">Saving on this phone only.</div>
+        <div class="acts"><button class="ghost" type="button" id="sOff">Use this device only</button><button class="primary" type="submit">Connect</button></div>
+        <div class="status" id="sStat">Saving on this device only.</div>
       </form>
-      <div id="linkBox" hidden style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
-        <div class="acts" style="justify-content:flex-start"><button class="ghost" type="button" id="copyLink">Copy connect link</button></div>
-        <div class="note" id="linkNote">Opening this link on another phone or browser connects it to your Sheet in one tap. Anyone with the link can read and change your Sheet, so keep it private, like a password.</div>
+      <div id="linkBox" style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+        <div class="acts" style="justify-content:flex-start"><button class="ghost" type="button" id="copyLink" disabled>Copy connect link</button></div>
+        <div class="note" id="linkNote">Connect this device first with the address and token, then copy the link here for your other devices.</div>
       </div>
     </div>
     <div class="sechead"><h2>Reminders</h2></div>
@@ -350,7 +351,7 @@ function sample() {
 const empty = () => Object.fromEntries(KINDS.map(k => [k, []]));
 
 const LocalStore = {
-  name: "this phone",
+  name: "this device",
   async load() { try { const s = JSON.parse(localStorage.getItem(KEY)); if (s?.income) return { ...empty(), ...s }; } catch (e) {} return sample(); },
   async put() { this._save(); }, async remove() { this._save(); },
   _save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {} },
@@ -378,6 +379,7 @@ try { const m = location.hash.match(/^#connect=([\w-]+)$/);
     if (SCRIPT_URL.test(c.u) && typeof c.t === "string" && c.t) localStorage.setItem(CONN, JSON.stringify({ url: c.u, token: c.t }));
     history.replaceState(null, "", location.pathname + location.search); } } catch (e) {}
 const keepStorage = () => { try { navigator.storage?.persist?.(); } catch (e) {} };
+const linkOn = on => { $("copyLink").disabled = !on; $("linkNote").textContent = on ? "Opening this link on another device or browser connects it to your Sheet in one tap. Anyone with the link can read and change your Sheet, so keep it private, like a password." : "Connect this device first with the address and token, then copy the link here for your other devices."; };
 try { const c = JSON.parse(localStorage.getItem(CONN)); if (c?.url) store = SheetStore(c.url, c.token); } catch (e) {}
 let prefs = {}; try { prefs = JSON.parse(localStorage.getItem(PREF)) || {}; } catch (e) {}
 const savePrefs = () => { try { localStorage.setItem(PREF, JSON.stringify(prefs)); } catch (e) {} };
@@ -709,7 +711,7 @@ function openBudget() {
 }
 
 function openCard() {
-  $("f").innerHTML = `<h3>Dollars on your card now</h3><p class="note" style="margin:0">The planner takes these off what you need to top up. Kept on this phone.</p>${inp("cardUsd", "On the card, USD", Number(prefs.cardUsd) || "", "number")}<div class="acts"><button type="button" class="ghost" id="fCancel">Cancel</button><button class="primary" type="submit">Save</button></div>`;
+  $("f").innerHTML = `<h3>Dollars on your card now</h3><p class="note" style="margin:0">The planner takes these off what you need to top up. Kept on this device.</p>${inp("cardUsd", "On the card, USD", Number(prefs.cardUsd) || "", "number")}<div class="acts"><button type="button" class="ghost" id="fCancel">Cancel</button><button class="primary" type="submit">Save</button></div>`;
   $("f").onsubmit = e => { e.preventDefault(); prefs.cardUsd = Math.max(0, Number(get("cardUsd")) || 0); savePrefs(); $("dlg").close(); render(); };
   $("fCancel").onclick = () => $("dlg").close();
   $("dlg").showModal();
@@ -720,7 +722,7 @@ async function nothingToday() {
   db.expenses.push(n); render(); toast("Logged. <b>" + logStreak() + "</b> day" + (logStreak() > 1 ? "s" : "") + " in a row"); await save(() => store.put("expenses", n));
 }
 let warned = false;
-async function save(fn) { try { await fn(); } catch (e) { if (!warned) { warned = true; $("today").textContent = "Could not reach the Sheet. Saved on this phone; it will retry when you reconnect."; } } }
+async function save(fn) { try { await fn(); } catch (e) { if (!warned) { warned = true; $("today").textContent = "Could not reach the Sheet. Saved on this device; it will retry when you reconnect."; } } }
 
 /* ================= events ================= */
 let view = "home";
@@ -757,21 +759,21 @@ $("sheetForm").onsubmit = async e => {
   e.preventDefault(); const url = $("sUrl").value.trim(), token = $("sTok").value.trim();
   if (!/^https:\/\/script\.google\.com\/macros\/s\//.test(url)) { $("sStat").textContent = "That address should start with https://script.google.com/macros/s/"; return; }
   $("sStat").textContent = "Checking…";
-  try { const s = SheetStore(url, token), d = await s.load(); db = d; store = s; LocalStore._save(); try { localStorage.setItem(CONN, JSON.stringify({ url, token })); } catch (x) {} keepStorage(); $("linkBox").hidden = false; $("sStat").textContent = "Connected. Reading from your Google Sheet."; render(); }
+  try { const s = SheetStore(url, token), d = await s.load(); db = d; store = s; LocalStore._save(); try { localStorage.setItem(CONN, JSON.stringify({ url, token })); } catch (x) {} keepStorage(); linkOn(true); $("sStat").textContent = "Connected. Reading from your Google Sheet."; render(); }
   catch (x) { $("sStat").textContent = "Could not reach the Sheet. Check the address and token, and that the web app is deployed for Anyone."; }
 };
-$("sOff").onclick = () => { try { localStorage.removeItem(CONN); } catch (x) {} $("linkBox").hidden = true; store = LocalStore; $("sStat").textContent = "Saving on this phone only."; render(); };
+$("sOff").onclick = () => { try { localStorage.removeItem(CONN); } catch (x) {} linkOn(false); store = LocalStore; $("sStat").textContent = "Saving on this device only."; render(); };
 $("copyLink").onclick = async () => { try { const c = JSON.parse(localStorage.getItem(CONN)); if (!c?.url) return;
   const code = btoa(unescape(encodeURIComponent(JSON.stringify({ u: c.url, t: c.token })))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  await navigator.clipboard.writeText(location.origin + location.pathname + "#connect=" + code); $("linkNote").textContent = "Copied. Save it somewhere private, like your password manager, and open it on any new phone or browser."; }
+  await navigator.clipboard.writeText(location.origin + location.pathname + "#connect=" + code); $("linkNote").textContent = "Copied. Save it somewhere private, like your password manager, and open it on any new device or browser."; }
   catch (x) { $("linkNote").textContent = "Copy was blocked here."; } };
 $("copyJson").onclick = async () => { try { const d = {}; KINDS.forEach(k => d[k] = db[k]); await navigator.clipboard.writeText(JSON.stringify(d, null, 1)); $("copyStat").textContent = "Copied."; } catch (x) { $("copyStat").textContent = "Copy was blocked here."; } };
 $("clearSample").onclick = () => { if (!db.sample) { $("copyStat").textContent = "No sample data left."; return; } const src = db.sources; db = empty(); db.sources = src; LocalStore._save(); render(); $("copyStat").textContent = "Sample data removed. Your sources stay."; };
 
 (async () => {
   let ok = true; try { db = await store.load(); } catch (e) { ok = false; db = await LocalStore.load(); }
-  try { const c = JSON.parse(localStorage.getItem(CONN)); if (c) { $("sUrl").value = c.url; $("sTok").value = c.token; $("linkBox").hidden = false; keepStorage();
-    $("sStat").textContent = ok ? "Connected to your Google Sheet." : "Could not reach the Sheet, showing what this phone saved. It will try again next time."; } } catch (e) {}
+  try { const c = JSON.parse(localStorage.getItem(CONN)); if (c) { $("sUrl").value = c.url; $("sTok").value = c.token; linkOn(true); keepStorage();
+    $("sStat").textContent = ok ? "Connected to your Google Sheet." : "Could not reach the Sheet, showing what this device saved. It will try again next time."; } } catch (e) {}
   render(); fresh("home");
   // the daily rule: after 6 PM, ask once a day for today's spending if nothing is logged
   if (new Date().getHours() >= 18 && !loggedToday() && prefs.asked !== TODAY) { prefs.asked = TODAY; savePrefs(); open("expenses"); }
