@@ -10,11 +10,12 @@
  */
 const TABS = {
   sources: ["id", "name", "logo", "currency", "active"],
-  income: ["id", "date", "source", "amount", "currency", "status", "note"],
+  income: ["id", "date", "source", "amount", "currency", "status", "note", "name", "split"],
   expenses: ["id", "date", "category", "description", "amount", "currency", "method", "ref"],
   subscriptions: ["id", "name", "logo", "amount", "currency", "cycle", "day", "month", "category", "method", "active", "paid"],
   budgets: ["id", "month", "category", "currency", "amount"],
   goals: ["id", "name", "logo", "target", "currency", "saved", "active"],
+  allocations: ["id", "date", "income", "goal", "amount", "currency"], // money given to a goal from one payment
   settings: ["id", "value"],
 };
 const DATE_COLS = ["date"];

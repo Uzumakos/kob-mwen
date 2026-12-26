@@ -290,7 +290,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 <script>
 {
 /* ================= data layer: one array per Google Sheet tab ================= */
-const KINDS = ["sources", "income", "expenses", "subscriptions", "budgets", "goals", "settings"];
+const KINDS = ["sources", "income", "expenses", "subscriptions", "budgets", "goals", "allocations", "settings"];
 const CURS = ["HTG", "USD"];
 const CATS = ["Rent", "Food", "Transport", "Internet & phone", "Subscriptions", "Family", "Health", "Entertainment", "Business", "Other"];
 const NOTHING = "Nothing spent";
@@ -340,6 +340,7 @@ function sample() {
       { id: "g1", name: "New phone", logo: "📱", target: 40000, currency: "HTG", saved: 6000, active: true },
       { id: "g2", name: "Emergency fund", logo: "🛟", target: 30000, currency: "HTG", saved: 0, active: true },
     ],
+    allocations: [],
     settings: [],
     budgets: [
       { id: m + "|All|HTG", month: m, category: "All", currency: "HTG", amount: 80000 },
@@ -417,12 +418,16 @@ function logStreak() { // days in a row, ending today or yesterday, with any exp
 }
 const loggedToday = () => db.expenses.some(e => String(e.date).slice(0, 10) === TODAY);
 const sourceOf = name => db.sources.find(s => s.name === name);
-// A payment can be put toward a savings goal: its note ends with [goal:<id>]. That money is not split.
-const GOAL_TAG = /\s*\[goal:([^\]]+)\]\s*$/;
-const goalOfPay = p => { const m = String(p?.note || "").match(GOAL_TAG); return m ? db.goals.find(g => g.id === m[1]) || null : null; };
-const noteText = p => String(p?.note || "").replace(GOAL_TAG, "");
-const goalPays = g => db.income.filter(p => goalOfPay(p) === g && p.currency === g.currency);
-const goalSaved = g => (Number(g.saved) || 0) + goalPays(g).filter(p => p.status === "Received").reduce((a, p) => a + Number(p.amount || 0), 0);
+// Each payment has a name. Nothing is split or sent to a goal unless chosen: split is off by default,
+// and money goes to a goal only by an allocation (this payment, this goal, this amount).
+const isSplit = p => p?.split === true || String(p?.split).toUpperCase() === "TRUE";
+const payName = p => String(p?.name || "").trim() || p?.source || "";
+const allocsOf = p => db.allocations.filter(a => a.income === p.id);
+const allocated = p => allocsOf(p).reduce((s, a) => s + Number(a.amount || 0), 0);
+const unallocated = p => Math.max(0, Number(p.amount || 0) - allocated(p));
+const goalAllocs = g => db.allocations.filter(a => a.goal === g.id).map(a => ({ a, p: db.income.find(q => q.id === a.income) })).filter(x => x.p);
+const goalSaved = g => (Number(g.saved) || 0) + goalAllocs(g).filter(x => x.p.status === "Received").reduce((s, x) => s + Number(x.a.amount || 0), 0);
+const goalComing = g => goalAllocs(g).filter(x => x.p.status !== "Received").sort((a, b) => parse(a.p.date) - parse(b.p.date));
 
 /* ================= logos ================= */
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -452,16 +457,15 @@ function topupGroups() {
 }
 // How a payment could be split: subscriptions due before the next payment come out first, the rest by the shares in Settings.
 function splitFor(p) {
-  const amt = Number(p.amount) || 0, start = parse(p.date), later = db.income.filter(q => q !== p && !goalOfPay(q) && (q.status === "Expected" || q.status === "Received") && parse(q.date) > start).map(q => parse(q.date)).sort((a, b) => a - b)[0];
+  const amt = unallocated(p), start = parse(p.date), later = db.income.filter(q => q !== p && unallocated(q) > 0 && (q.status === "Expected" || q.status === "Received") && parse(q.date) > start).map(q => parse(q.date)).sort((a, b) => a - b)[0];
   const end = later || new Date(start.getFullYear(), start.getMonth() + 1, start.getDate());
   let subs = 0; const names = [];
   for (let k = 0; k < 3; k++) { const d0 = new Date(start.getFullYear(), start.getMonth() + k, 1);
     for (const s of activeSubs()) { const d = dueIn(s, d0.getFullYear(), d0.getMonth()); if (!d || d < start || d >= end || isPaid(s, d)) continue;
       const v = s.currency === p.currency ? Number(s.amount) : s.currency === "USD" && p.currency === "HTG" ? Number(s.amount) * perUsd() : 0; if (v) { subs += v; names.push(s.name); } } }
   subs = Math.min(amt, Math.ceil(subs)); const rest = amt - subs, sp = splitOf(), total = Object.values(sp).reduce((a, b) => a + b, 0) || 1, part = k => Math.round(rest * sp[k] / total);
-  const goals = db.goals.filter(g => isOn(g.active) && g.currency === p.currency && goalSaved(g) < Number(g.target)).slice(0, 1);
-  const savings = part("savings"), each = goals.length ? savings : 0;
-  return { amt, subs, names, end, rows: [["Bills and food", part("bills")], ["Savings", savings], ["Business", part("business")], ["Personal", rest - part("bills") - savings - part("business")]], goals: goals.map(g => [g.name, each]) };
+  const savings = part("savings");
+  return { amt, subs, names, end, rows: [["Bills and food", part("bills")], ["Savings", savings], ["Business", part("business")], ["Personal", rest - part("bills") - savings - part("business")]] };
 }
 
 /* ================= rendering ================= */
@@ -484,13 +488,13 @@ function fresh(v) { const s = $("v-" + v); if (!s?.classList) return; s.classLis
 function pop(id) { const b = document.querySelector('[data-paid="' + id + '"]'); if (b?.classList) b.classList.add("pop"); }
 
 function planHtml(p) {
-  const tg = goalOfPay(p);
-  if (tg) { const c = p.currency, left = Math.max(0, Number(tg.target) - goalSaved(tg) - (p.status === "Expected" ? Number(p.amount) : 0));
-    return `<div class="lab">${esc(p.source)} · ${esc(short(parse(p.date)))}${p.status === "Expected" ? " · expected" : ""}</div><div class="num" style="font-size:21px;font-weight:700;margin-bottom:6px">${esc(fmt(p.amount, c))}</div><div class="note" style="margin:0">All of it goes to your ${esc(tg.name)} goal, so it isn't split. ${left ? esc(fmt(left, c)) + " still to save after it." : "That reaches the goal."}</div>`; }
-  const s = splitFor(p), c = p.currency, line = (k, v, strong) => `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0"><span${strong ? ' style="font-weight:600"' : ""}>${esc(k)}</span><span class="num" style="font-weight:600">${esc(fmt(v, c))}</span></div>`;
-  return `<div class="lab">${esc(p.source)} · ${esc(short(parse(p.date)))}${p.status === "Expected" ? " · expected" : ""}</div><div class="num" style="font-size:21px;font-weight:700;margin-bottom:6px">${esc(fmt(s.amt, c))}</div>`
+  const c = p.currency, head = `<div class="lab">${esc(payName(p))} · ${esc(short(parse(p.date)))}${p.status === "Expected" ? " · expected" : ""}</div><div class="num" style="font-size:21px;font-weight:700;margin-bottom:6px">${esc(fmt(p.amount, c))}</div>`;
+  const given = allocsOf(p).map(a => `${esc(db.goals.find(g => g.id === a.goal)?.name || "a goal")} ${esc(fmt(a.amount, c))}`);
+  const goalLine = given.length ? `<div class="note" style="margin:0 0 6px">To your goals: ${given.join(", ")}.</div>` : "";
+  if (!isSplit(p)) return head + goalLine + `<div class="note" style="margin:0">Not split. ${esc(fmt(unallocated(p), c))} is free to use. To see a suggested split, open this payment and choose Split it: Yes.</div>`;
+  const s = splitFor(p), line = (k, v, strong) => `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0"><span${strong ? ' style="font-weight:600"' : ""}>${esc(k)}</span><span class="num" style="font-weight:600">${esc(fmt(v, c))}</span></div>`;
+  return head + goalLine + (given.length ? line("Left to split", s.amt, true) : "")
     + (s.subs ? line("Bills and subscriptions first: " + s.names.join(", "), s.subs, true) : "") + s.rows.map(([k, v]) => line(k, v)).join("")
-    + (s.goals.length ? `<div class="note">Savings go to your ${esc(s.goals[0][0])} goal, then the next one once it's reached.</div>` : "")
     + `<div class="note">${s.subs ? "What's due before " + esc(short(s.end)) + " comes out first, dollars at your top-up rate. " : ""}A suggestion from your shares in Settings.</div>`;
 }
 
@@ -531,7 +535,7 @@ function render() {
   // recent activity
   const acts = [...db.income.map(p => ({ k: "income", x: p, d: p.date })), ...db.expenses.map(e => ({ k: "expenses", x: e, d: e.date }))].sort((a, b) => String(b.d).localeCompare(String(a.d)) || 0);
   const rowOf = ({ k, x }) => k === "income"
-    ? `<div class="row" role="button" tabindex="0" data-edit="income:${esc(x.id)}">${logoHtml(sourceOf(x.source)?.logo, x.source)}<div class="mid"><div class="t">${esc(x.source)}</div><div class="m">${esc(short(parse(x.date)))} · ${esc(x.status)}${noteText(x) ? " · " + esc(noteText(x)) : ""}${goalOfPay(x) ? " · for " + esc(goalOfPay(x).name) : ""}</div></div><div class="amt ${x.status === "Received" ? "in" : ""}">+${esc(fmt(x.amount, x.currency))}</div></div>`
+    ? `<div class="row" role="button" tabindex="0" data-edit="income:${esc(x.id)}">${logoHtml(sourceOf(x.source)?.logo, x.source)}<div class="mid"><div class="t">${esc(payName(x))}</div><div class="m">${x.name ? esc(x.source) + " · " : ""}${esc(short(parse(x.date)))} · ${esc(x.status)}${x.note ? " · " + esc(x.note) : ""}${allocsOf(x).length ? " · " + esc(fmt(allocated(x), x.currency)) + " to goals" : ""}</div></div><div class="amt ${x.status === "Received" ? "in" : ""}">+${esc(fmt(x.amount, x.currency))}</div></div>`
     : `<div class="row" role="button" tabindex="0" data-edit="expenses:${esc(x.id)}">${logoHtml(catIcon[x.category] || "•", x.category, "ex")}<div class="mid"><div class="t">${esc(x.description || x.category)}</div><div class="m">${esc(short(parse(x.date)))} · ${esc(x.category)}${x.method ? " · " + esc(x.method) : ""}</div></div><div class="amt">${x.category === NOTHING ? "0" : "−" + esc(fmt(x.amount, x.currency))}</div></div>`;
   $("recent").innerHTML = acts.length ? acts.slice(0, 6).map(rowOf).join("") : `<div class="empty">Nothing logged yet. Start with today's spending.</div>`;
   $("sample").hidden = !db.sample;
@@ -543,7 +547,7 @@ function render() {
     : `<div class="empty">No dollar charges in the next two months.</div>`;
 
   // money needed before the next payment: gourde bills, plus card top-ups due by then
-  const np = db.income.filter(q => q.status === "Expected" && parse(q.date) >= T && Number(q.amount)).sort((a, b) => parse(a.date) - parse(b.date))[0];
+  const np = db.income.filter(q => q.status === "Expected" && parse(q.date) >= T && unallocated(q) > 0).sort((a, b) => parse(a.date) - parse(b.date))[0];
   const until = np ? parse(np.date) : new Date(T.getFullYear(), T.getMonth() + 1, T.getDate());
   const bills = [];
   for (let k = 0; k < 3; k++) { const d0 = new Date(T.getFullYear(), T.getMonth() + k, 1);
@@ -559,7 +563,7 @@ function render() {
     : `<div class="empty">Nothing due before your next payment.</div>`;
 
   // next payment plan
-  const nextPay = db.income.filter(q => q.status === "Expected" && parse(q.date) >= T && Number(q.amount)).sort((a, b) => parse(a.date) - parse(b.date))[0];
+  const nextPay = db.income.filter(q => q.status === "Expected" && parse(q.date) >= T && unallocated(q) > 0).sort((a, b) => parse(a.date) - parse(b.date))[0];
   $("plan").innerHTML = nextPay ? planHtml(nextPay) : `<div class="note" style="margin:0">Add an expected payment with its amount, and its split shows here.</div>`;
 
   // client work: quoted or invoiced, not paid yet
@@ -567,14 +571,14 @@ function render() {
   const cwSum = st => CURS.map(c => [c, cw.filter(q => q.status === st && q.currency === c).reduce((a, q) => a + Number(q.amount || 0), 0)]).filter(x => x[1]).map(([c, n]) => fmt(n, c)).join(" + ");
   $("clients").innerHTML = cw.length
     ? `<div class="row"><span class="logo">💼</span><div class="mid"><div class="t">${cwSum("Invoiced") ? esc(cwSum("Invoiced")) + " invoiced" : "Nothing invoiced"}</div><div class="m">${cwSum("Quoted") ? esc(cwSum("Quoted")) + " quoted, not confirmed" : "No open quotes"}</div></div></div>`
-      + cw.map(q => `<div class="row">${logoHtml(sourceOf(q.source)?.logo, q.source)}<div class="mid" role="button" tabindex="0" data-edit="income:${esc(q.id)}"><div class="t">${esc(noteText(q) || q.source)}</div><div class="m">${esc(q.status)} · ${parse(q.date) < T && q.status === "Invoiced" ? '<b class="lt">due since ' + esc(short(parse(q.date))) + "</b>" : esc(short(parse(q.date)))}</div></div><div class="amt">${esc(fmt(q.amount, q.currency))}</div>${q.status === "Invoiced" ? `<button type="button" class="ghost" data-clientpaid="${esc(q.id)}" style="min-height:36px;padding:0 12px">Paid</button>` : ""}</div>`).join("")
+      + cw.map(q => `<div class="row">${logoHtml(sourceOf(q.source)?.logo, q.source)}<div class="mid" role="button" tabindex="0" data-edit="income:${esc(q.id)}"><div class="t">${esc(String(q.name || "").trim() || q.note || q.source)}</div><div class="m">${esc(q.status)} · ${parse(q.date) < T && q.status === "Invoiced" ? '<b class="lt">due since ' + esc(short(parse(q.date))) + "</b>" : esc(short(parse(q.date)))}</div></div><div class="amt">${esc(fmt(q.amount, q.currency))}</div>${q.status === "Invoiced" ? `<button type="button" class="ghost" data-clientpaid="${esc(q.id)}" style="min-height:36px;padding:0 12px">Paid</button>` : ""}</div>`).join("")
     : `<div class="empty">No quotes or invoices yet. Add client work you've quoted or billed, and it shows here until it's paid.</div>`;
 
   // savings goals
   const gl = db.goals.filter(g => isOn(g.active));
   const firstOpen = c => gl.find(g => g.currency === c && goalSaved(g) < Number(g.target));
-  $("goals").innerHTML = gl.length ? gl.map(g => { const fo = firstOpen(g.currency), after = fo && fo !== g && goalSaved(g) < Number(g.target) ? fo.name : "", sv = goalSaved(g), pct = Math.min(100, (sv / (Number(g.target) || 1)) * 100), coming = goalPays(g).filter(p => p.status === "Expected").sort((a, b) => parse(a.date) - parse(b.date));
-    return `<div class="row" role="button" tabindex="0" data-edit="goals:${esc(g.id)}">${logoHtml(g.logo, g.name)}<div class="mid"><div class="t">${esc(g.name)}</div><div class="m">${esc(fmt(sv, g.currency))} of ${esc(fmt(Number(g.target) || 0, g.currency))}${coming.length ? " · " + esc(fmt(coming.reduce((a, p) => a + Number(p.amount || 0), 0), g.currency)) + " coming " + esc(short(parse(coming[0].date))) + " from " + esc(coming[0].source) : ""}${after ? " · after " + esc(after) : ""}</div><div class="bar" style="background:var(--line);margin-top:6px" role="img" aria-label="${Math.round(pct)}% saved"><i style="width:${pct}%;background:var(--blue)"></i></div></div><div class="amt">${Math.round(pct)}%</div></div>`; }).join("")
+  $("goals").innerHTML = gl.length ? gl.map(g => { const fo = firstOpen(g.currency), after = fo && fo !== g && goalSaved(g) < Number(g.target) ? fo.name : "", sv = goalSaved(g), pct = Math.min(100, (sv / (Number(g.target) || 1)) * 100), coming = goalComing(g);
+    return `<div class="row">${logoHtml(g.logo, g.name)}<div class="mid" role="button" tabindex="0" data-edit="goals:${esc(g.id)}"><div class="t">${esc(g.name)}</div><div class="m">${esc(fmt(sv, g.currency))} of ${esc(fmt(Number(g.target) || 0, g.currency))}${coming.length ? " · " + esc(fmt(coming.reduce((s, x) => s + Number(x.a.amount || 0), 0), g.currency)) + " coming " + esc(short(parse(coming[0].p.date))) + " from " + esc(payName(coming[0].p)) : ""}${after ? " · after " + esc(after) : ""}</div><div class="bar" style="background:var(--line);margin-top:6px" role="img" aria-label="${Math.round(pct)}% saved"><i style="width:${pct}%;background:var(--blue)"></i></div></div><div class="amt">${Math.round(pct)}%</div><button type="button" class="ghost" data-alloc="${esc(g.id)}" aria-label="Add money to ${esc(g.name)} from a payment" style="min-height:36px;padding:0 12px">+ Add</button></div>`; }).join("")
     : `<div class="empty">No goal yet. Add one, like an emergency fund or a new laptop.</div>`;
 
   // settings: split shares
@@ -640,7 +644,7 @@ const actsHtml = item => `<div class="acts">${item ? '<button type="button" clas
 function open(kind, id, preset = {}) {
   const list = db[kind], item = list.find(x => x.id === id);
   const defaults = {
-    income: { date: TODAY, source: db.sources[0]?.name || "", amount: "", currency: db.sources[0]?.currency || "HTG", status: "Received", note: "" },
+    income: { name: "", date: TODAY, source: db.sources[0]?.name || "", amount: "", currency: db.sources[0]?.currency || "HTG", status: "Received", note: "", split: false },
     expenses: { date: TODAY, category: "Food", description: "", amount: "", currency: "HTG", method: "Cash", ref: "" },
     subscriptions: { name: "", logo: "", amount: "", currency: "USD", cycle: "Monthly", day: T.getDate(), month: T.getMonth() + 1, category: "Mandatory", method: "", active: true, paid: "" },
     sources: { name: "", logo: "", currency: "", active: true },
@@ -649,18 +653,20 @@ function open(kind, id, preset = {}) {
   const v = { ...defaults[kind], ...(item || preset) };
   const title = { income: "income", expenses: "spending", subscriptions: "subscription", sources: "income source", goals: "savings goal" }[kind];
   let body = "";
-  if (kind === "income") body = `<div class="two">${inp("amount", "Amount", v.amount, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${sel("source", "Source", v.source, db.sources.filter(s => isOn(s.active) || s.name === v.source).map(s => s.name))}${sel("status", "Status", v.status, ["Received", "Expected", "Invoiced", "Quoted"])}</div>${inp("date", "Date", v.date, "date", "required")}${inp("note", "Client or note", noteText(v))}${sel("goal", "Put toward", goalOfPay(v)?.name || "Nothing, split it", ["Nothing, split it", ...db.goals.filter(g => isOn(g.active) || g === goalOfPay(v)).map(g => g.name)])}`;
+  if (kind === "income") body = `${inp("name", "Name", v.name, "text", 'placeholder="January salary, Shop website…"')}<div class="two">${inp("amount", "Amount", v.amount, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${sel("source", "Source", v.source, db.sources.filter(s => isOn(s.active) || s.name === v.source).map(s => s.name))}${sel("status", "Status", v.status, ["Received", "Expected", "Invoiced", "Quoted"])}</div>${inp("date", "Date", v.date, "date", "required")}${inp("note", "Note", v.note, "text", 'placeholder="Client, project, anything to remember"')}${sel("split", "Split it with my shares", isSplit(v) ? "Yes" : "No", ["No", "Yes"])}`
+    + (item && allocsOf(item).length ? `<div class="note">To your goals: ${allocsOf(item).map(a => esc(db.goals.find(g => g.id === a.goal)?.name || "a goal") + " " + esc(fmt(a.amount, item.currency))).join(", ")}. ${esc(fmt(unallocated(item), item.currency))} left.</div>` : "");
   if (kind === "expenses") body = `<div class="two">${inp("amount", "Amount", v.amount, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${sel("category", "Category", v.category, v.category === NOTHING ? [NOTHING, ...CATS] : CATS)}${inp("date", "Date", v.date, "date", "required")}</div>${inp("description", "What for", v.description, "text", 'placeholder="Market, gas, lunch…"')}${inp("method", "Paid with", v.method, "text", 'placeholder="Cash, MonCash, NatCash, card…"')}`;
   if (kind === "subscriptions") body = `<div class="two">${inp("name", "Name", v.name, "text", "required")}${inp("logo", "Logo", v.logo)}</div>${logoHint}<div class="two">${inp("amount", "Amount", v.amount, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${sel("category", "Type", v.category, ["Mandatory", "Optional"])}${sel("cycle", "Billed", v.cycle, ["Monthly", "Yearly"])}</div><div class="two">${sel("day", "Due day", v.day || "Choose", ["Choose", ...Array.from({ length: 31 }, (_, i) => i + 1)])}${sel("month", "Month (yearly only)", v.month || T.getMonth() + 1, Array.from({ length: 12 }, (_, i) => i + 1))}</div>${inp("method", "Paid with", v.method, "text", 'placeholder="Card, MonCash, NatCash…"')}${sel("active", "Status", isOn(v.active) ? "Active" : "Paused", ["Active", "Paused"])}`;
   if (kind === "sources") body = `<div class="two">${inp("name", "Name", v.name, "text", "required")}${inp("logo", "Logo", v.logo)}</div>${logoHint}${sel("currency", "Usually paid in", v.currency || "HTG or USD", ["HTG or USD", ...CURS])}${sel("active", "Status", isOn(v.active) ? "Active" : "Paused", ["Active", "Paused"])}`;
-  if (kind === "goals") body = `<div class="two">${inp("name", "Name", v.name, "text", "required")}${inp("logo", "Logo", v.logo)}</div><div class="two">${inp("target", "Target", v.target, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${inp("saved", "Saved so far", v.saved, "number")}${inp("addNow", "Add now", "", "number", 'placeholder="0"')}</div>${sel("active", "Status", isOn(v.active) ? "Active" : "Paused", ["Active", "Paused"])}`;
-  if (kind === "income" && item && Number(item.amount)) body += `<details><summary>How to split this payment</summary><div style="padding-bottom:8px">${planHtml(item)}</div></details>`;
+  if (kind === "goals") body = `<div class="two">${inp("name", "Name", v.name, "text", "required")}${inp("logo", "Logo", v.logo)}</div><div class="two">${inp("target", "Target", v.target, "number", "required")}${sel("currency", "Currency", v.currency, CURS)}</div><div class="two">${inp("saved", "Saved outside payments", v.saved, "number")}${inp("addNow", "Add now", "", "number", 'placeholder="0"')}</div>${sel("active", "Status", isOn(v.active) ? "Active" : "Paused", ["Active", "Paused"])}`
+    + (item ? `<div class="lab" style="margin-top:10px">From payments</div>` + (goalAllocs(item).length ? goalAllocs(item).map(({ a, p }) => `<div style="display:flex;align-items:center;gap:8px;padding:4px 0"><span style="flex:1">${esc(payName(p))} · ${esc(short(parse(p.date)))}${p.status === "Received" ? "" : " · " + esc(p.status.toLowerCase())}</span><b class="num">${esc(fmt(a.amount, a.currency))}</b><button type="button" class="ghost" data-unalloc="${esc(a.id)}" style="min-height:32px;padding:0 10px">Remove</button></div>`).join("") : `<div class="note" style="margin:0">None yet. Use + Add on the goal to take money from a payment.</div>`) : "");
+  if (kind === "income" && item && Number(item.amount) && isSplit(item)) body += `<details><summary>How to split this payment</summary><div style="padding-bottom:8px">${planHtml(item)}</div></details>`;
   $("f").innerHTML = `<h3>${item ? "Edit" : "New"} ${title}</h3>` + body + actsHtml(item);
   if (kind === "income") $("x-source").onchange = () => { const c = sourceOf(get("source"))?.currency; if (c) $("x-currency").value = c; };
   $("f").onsubmit = async e => {
     e.preventDefault();
     const base = { id: item?.id ?? uid() };
-    const n = kind === "income" ? { ...base, date: get("date"), source: get("source"), amount: Number(get("amount")), currency: get("currency"), status: get("status"), note: (() => { const g = db.goals.find(x => x.name === get("goal")); return (get("note").replace(GOAL_TAG, "") + (g ? " [goal:" + g.id + "]" : "")).trim(); })() }
+    const n = kind === "income" ? { ...base, date: get("date"), source: get("source"), amount: Number(get("amount")), currency: get("currency"), status: get("status"), note: get("note").trim(), name: get("name").trim(), split: get("split") === "Yes" }
       : kind === "expenses" ? { ...base, date: get("date"), category: get("category"), description: get("description"), amount: Number(get("amount")), currency: get("currency"), method: get("method"), ref: item?.ref ?? "" }
       : kind === "subscriptions" ? { ...base, name: get("name"), logo: get("logo"), amount: Number(get("amount")), currency: get("currency"), cycle: get("cycle"), day: Number(get("day")) || "", month: get("cycle") === "Yearly" ? Number(get("month")) : "", category: get("category"), method: get("method"), active: get("active") === "Active", paid: item?.paid ?? "" }
       : kind === "goals" ? { ...base, name: get("name"), logo: get("logo"), target: Number(get("target")), currency: get("currency"), saved: (Number(get("saved")) || 0) + (Number(get("addNow")) || 0), active: get("active") === "Active" }
@@ -671,6 +677,28 @@ function open(kind, id, preset = {}) {
   };
   $("fCancel").onclick = () => $("dlg").close();
   if (item) $("fDel").onclick = async () => { db[kind] = list.filter(x => x.id !== id); $("dlg").close(); render(); await save(() => store.remove(kind, id)); };
+  $("dlg").showModal();
+}
+
+/* take money for a goal from one payment, by hand */
+function openAlloc(goalId) {
+  const g = db.goals.find(x => x.id === goalId); if (!g) return;
+  const pays = db.income.filter(p => p.currency === g.currency && (p.status === "Received" || p.status === "Expected") && unallocated(p) > 0).sort((a, b) => parse(b.date) - parse(a.date));
+  const label = p => `${payName(p)} · ${short(parse(p.date))}${p.status === "Expected" ? " (expected)" : ""} · ${fmt(unallocated(p), p.currency)} left`;
+  const need = Math.max(0, Number(g.target) - goalSaved(g) - goalComing(g).reduce((s, x) => s + Number(x.a.amount || 0), 0));
+  if (!pays.length) { $("f").innerHTML = `<h3>Add to ${esc(g.name)}</h3><p class="note">No ${esc(g.currency)} payment has money left to give. Add a payment first, then come back.</p><div class="acts"><button type="button" class="ghost" id="fCancel">Close</button></div>`; $("fCancel").onclick = () => $("dlg").close(); $("f").onsubmit = e => e.preventDefault(); $("dlg").showModal(); return; }
+  $("f").innerHTML = `<h3>Add to ${esc(g.name)}</h3><p class="note" style="margin:0">Pick the payment and how much of it goes to this goal. ${need ? esc(fmt(need, g.currency)) + " still to plan for the goal." : "The goal is already covered."}</p>
+    <label>From payment<select id="x-pay">${pays.map(p => `<option value="${esc(p.id)}">${esc(label(p))}</option>`).join("")}</select></label>
+    ${inp("amt", "Amount, " + g.currency, Math.min(unallocated(pays[0]), need || unallocated(pays[0])), "number", "required")}<div class="note" id="allocHint"></div>
+    <div class="acts"><button type="button" class="ghost" id="fCancel">Cancel</button><button class="primary" type="submit">Add</button></div>`;
+  const hint = () => { const p = pays.find(x => x.id === $("x-pay").value), v = Number(get("amt")) || 0; $("allocHint").textContent = v > unallocated(p) ? "That's more than this payment has left (" + fmt(unallocated(p), p.currency) + ")." : ""; };
+  $("x-pay").onchange = () => { const p = pays.find(x => x.id === $("x-pay").value); $("x-amt").value = Math.min(unallocated(p), need || unallocated(p)); hint(); };
+  $("x-amt").oninput = hint;
+  $("fCancel").onclick = () => $("dlg").close();
+  $("f").onsubmit = async e => { e.preventDefault(); const p = pays.find(x => x.id === $("x-pay").value), v = Number(get("amt")) || 0;
+    if (!p || v <= 0 || v > unallocated(p)) { hint(); return; }
+    const a = { id: uid(), date: TODAY, income: p.id, goal: g.id, amount: v, currency: g.currency };
+    db.allocations.push(a); $("dlg").close(); render(); toast(esc(fmt(v, g.currency)) + " to " + esc(g.name)); await save(() => store.put("allocations", a)); };
   $("dlg").showModal();
 }
 
@@ -736,6 +764,9 @@ document.addEventListener("click", async e => {
   const af = t.closest("[data-af]"); if (af) { actFilter = af.dataset.af; render(); return; }
   const pe = t.closest("[data-per]"); if (pe) { per = pe.dataset.per; renderStats(); return; }
   const cu = t.closest("[data-cur]"); if (cu) { statCur = cu.dataset.cur; renderStats(); return; }
+  const al = t.closest("[data-alloc]"); if (al) { openAlloc(al.dataset.alloc); return; }
+  const ua = t.closest("[data-unalloc]");
+  if (ua) { const a = db.allocations.find(x => x.id === ua.dataset.unalloc); if (!a) return; db.allocations = db.allocations.filter(x => x !== a); $("dlg").close(); render(); toast("Removed from the goal"); await save(() => store.remove("allocations", a.id)); return; }
   const cp = t.closest("[data-clientpaid]");
   if (cp) { const q = db.income.find(x => x.id === cp.dataset.clientpaid); if (!q) return; q.status = "Received"; q.date = TODAY; render(); toast("Payment received"); await save(() => store.put("income", q)); return; }
   const p = t.closest("[data-paid]");
